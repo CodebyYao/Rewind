@@ -19,6 +19,7 @@ import warp as wp
 sys.argv = _original_argv_trainer
 from scipy.spatial import KDTree
 import pickle
+import json
 import cv2
 # Optional imports for headless environments
 try:
@@ -65,6 +66,8 @@ class InvPhyTrainerWarp:
         data_path,
         base_dir,
         train_frame=None,
+        train_start=0,
+        train_end=None,
         mask_path=None,
         velocity_path=None,
         pure_inference_mode=False,
@@ -75,6 +78,10 @@ class InvPhyTrainerWarp:
         cfg.device = device
         cfg.run_name = base_dir.split("/")[-1]
         cfg.train_frame = train_frame
+        if train_end is None and train_frame is not None:
+            train_end = train_frame
+        cfg.train_start = train_start
+        cfg.train_end = train_end
 
         self.init_masks = None
         self.init_velocities = None
@@ -91,6 +98,8 @@ class InvPhyTrainerWarp:
             self.num_original_points = self.dataset.num_original_points
             self.num_surface_points = self.dataset.num_surface_points
             self.num_all_points = self.dataset.num_all_points
+            if cfg.train_start is not None and cfg.train_start > 0:
+                self.structure_points = self._deform_structure_points(cfg.train_start)
         elif cfg.data_type == "synthetic":
             self.dataset = SimpleData(visualize=False)
             self.object_points = self.dataset.data
@@ -118,9 +127,11 @@ class InvPhyTrainerWarp:
 
         # Initialize the vertices, springs, rest lengths and masses
         if self.controller_points is None:
-            firt_frame_controller_points = None
+            init_controller_points = None
         else:
-            firt_frame_controller_points = self.controller_points[0]
+            controller_start = cfg.train_start if cfg.train_start is not None else 0
+            controller_start = max(0, min(int(controller_start), self.dataset.frame_len - 1))
+            init_controller_points = self.controller_points[controller_start]
         (
             self.init_vertices,
             self.init_springs,
@@ -129,11 +140,12 @@ class InvPhyTrainerWarp:
             self.num_object_springs,
         ) = self._init_start(
             self.structure_points,
-            firt_frame_controller_points,
+            init_controller_points,
             object_radius=cfg.object_radius,
             object_max_neighbours=cfg.object_max_neighbours,
             controller_radius=cfg.controller_radius,
             controller_max_neighbours=cfg.controller_max_neighbours,
+            controller_min_neighbours=cfg.controller_min_neighbours,
             mask=self.init_masks,
         )
 
@@ -206,6 +218,7 @@ class InvPhyTrainerWarp:
         object_max_neighbours=30,
         controller_radius=0.04,
         controller_max_neighbours=50,
+        controller_min_neighbours=8,
         mask=None,
     ):
         object_points = object_points.cpu().numpy()
@@ -244,12 +257,19 @@ class InvPhyTrainerWarp:
                 # Connect the springs between the controller points and the object points
                 num_object_points = len(points)
                 points = np.concatenate([points, controller_points], axis=0)
+                controller_min_neighbours = min(
+                    int(controller_min_neighbours), num_object_points
+                )
                 for i in range(len(controller_points)):
                     [k, idx, _] = pcd_tree.search_hybrid_vector_3d(
                         controller_points[i],
                         controller_radius,
                         controller_max_neighbours,
                     )
+                    if len(idx) < controller_min_neighbours:
+                        [_, idx, _] = pcd_tree.search_knn_vector_3d(
+                            controller_points[i], controller_min_neighbours
+                        )
                     for j in idx:
                         springs.append([num_object_points + i, j])
                         rest_lengths.append(
@@ -319,10 +339,92 @@ class InvPhyTrainerWarp:
                 num_object_springs,
             )
 
+    def _resolve_train_range(self):
+        """Resolve the actual train start and end frame indices."""
+        train_start = getattr(cfg, "train_start", 0)
+        train_end = getattr(cfg, "train_end", None)
+        if train_end is None:
+            train_end = (
+                cfg.train_frame
+                if hasattr(cfg, "train_frame") and cfg.train_frame is not None
+                else self.dataset.frame_len
+            )
+        train_start = max(0, int(train_start))
+        train_end = min(int(train_end), self.dataset.frame_len)
+        if train_end <= train_start + 1:
+            raise ValueError(
+                f"Invalid train range: start={train_start}, end={train_end}"
+            )
+        return train_start, train_end
+
+    def _deform_structure_points(self, start_frame):
+        """Deform all structure points to start_frame without using invisible zero tracks."""
+        if self.num_original_points is None or start_frame <= 0:
+            return self.structure_points
+
+        obj0 = self.object_points[0].detach().cpu().numpy()
+        objt = self.object_points[start_frame].detach().cpu().numpy()
+        visible = self.object_visibilities[start_frame].detach().cpu().numpy()
+        valid_points = visible & (np.linalg.norm(objt, axis=1) > 1e-9)
+        if valid_points.sum() == 0:
+            raise ValueError(f"No visible object points at start frame {start_frame}")
+
+        deformed_original = obj0.copy()
+        deformed_original[valid_points] = objt[valid_points]
+        delta = deformed_original - obj0
+        if (~valid_points).sum() > 0:
+            tree = KDTree(obj0[valid_points])
+            _, nn_idx = tree.query(obj0[~valid_points])
+            nearest_valid = np.where(valid_points)[0][nn_idx]
+            deformed_original[~valid_points] = (
+                obj0[~valid_points] + delta[nearest_valid]
+            )
+
+        surface = (
+            self.structure_points[
+                self.num_original_points : self.num_surface_points
+            ]
+            .detach()
+            .cpu()
+            .numpy()
+        )
+        interior = (
+            self.structure_points[self.num_surface_points : self.num_all_points]
+            .detach()
+            .cpu()
+            .numpy()
+        )
+
+        extras = np.concatenate([surface, interior], axis=0)
+        if extras.size == 0:
+            new_structure = deformed_original
+        else:
+            tree = KDTree(obj0)
+            _, nn_idx = tree.query(extras)
+            extras_deformed = extras + delta[nn_idx]
+            new_structure = np.concatenate([deformed_original, extras_deformed], axis=0)
+
+        return torch.tensor(new_structure, dtype=torch.float32, device=cfg.device)
+
+    def _build_init_state(self, start_frame):
+        """Build initial state at start_frame using the zero-safe deformed structure."""
+        init_x = wp.to_torch(self.simulator.wp_init_vertices, requires_grad=False).clone()
+        init_v = wp.to_torch(self.simulator.wp_init_velocities, requires_grad=False).clone()
+        init_x_wp = wp.from_torch(init_x, dtype=wp.vec3, requires_grad=False)
+        init_v_wp = wp.from_torch(init_v, dtype=wp.vec3, requires_grad=False)
+        return init_x_wp, init_v_wp
+
     def train(self, start_epoch=-1):
+        # Resolve train range from cfg
+        train_start, train_end = self._resolve_train_range()
+        logger.info(f"Training on frames {train_start} to {train_end}")
+
         # Render the initial visualization
         video_path = f"{cfg.base_dir}/train/init.mp4"
-        self.visualize_sim(save_only=True, video_path=video_path)
+        if not self.visualize_sim(save_only=True, video_path=video_path):
+            logger.warning(
+                f"Initial visualization was not saved, continuing training: {video_path}"
+            )
 
         best_loss = None
         best_epoch = None
@@ -332,11 +434,11 @@ class InvPhyTrainerWarp:
             if cfg.data_type == "real":
                 total_chamfer_loss = 0.0
                 total_track_loss = 0.0
-            self.simulator.set_init_state(
-                self.simulator.wp_init_vertices, self.simulator.wp_init_velocities
-            )
+            # Build initial state at train_start
+            init_x, init_v = self._build_init_state(train_start)
+            self.simulator.set_init_state(init_x, init_v)
             with wp.ScopedTimer("backward"):
-                for j in tqdm(range(1, cfg.train_frame)):
+                for j in tqdm(range(train_start + 1, train_end)):
                     self.simulator.set_controller_target(j)
                     if self.simulator.object_collision_flag:
                         self.simulator.update_collision_graph()
@@ -383,10 +485,11 @@ class InvPhyTrainerWarp:
                         self.simulator.wp_states[-1].wp_v,
                     )
 
-            total_loss /= cfg.train_frame - 1
+            train_steps = train_end - train_start - 1
+            total_loss /= train_steps
             if cfg.data_type == "real":
-                total_chamfer_loss /= cfg.train_frame - 1
-                total_track_loss /= cfg.train_frame - 1
+                total_chamfer_loss /= train_steps
+                total_track_loss /= train_steps
             wandb.log(
                 {
                     "loss": total_loss,
@@ -414,17 +517,22 @@ class InvPhyTrainerWarp:
 
             if i % cfg.vis_interval == 0 or i == cfg.iterations - 1:
                 video_path = f"{cfg.base_dir}/train/sim_iter{i}.mp4"
-                self.visualize_sim(save_only=True, video_path=video_path)
-                wandb.log(
-                    {
-                        "video": wandb.Video(
-                            video_path,
-                            format="mp4",
-                            fps=cfg.FPS,
-                        ),
-                    },
-                    step=i,
-                )
+                video_saved = self.visualize_sim(save_only=True, video_path=video_path)
+                if video_saved and os.path.exists(video_path):
+                    wandb.log(
+                        {
+                            "video": wandb.Video(
+                                video_path,
+                                format="mp4",
+                                fps=cfg.FPS,
+                            ),
+                        },
+                        step=i,
+                    )
+                else:
+                    logger.warning(
+                        f"Skipping W&B video log because visualization was not saved: {video_path}"
+                    )
                 # Save the parameters
                 cur_model = {
                     "epoch": i,
@@ -556,9 +664,10 @@ class InvPhyTrainerWarp:
                 self.controller_points,
                 visualize=True,
             )
+            return True
         else:
             assert video_path is not None, "Please provide the video path to save"
-            visualize_pc(
+            return visualize_pc(
                 vertices[:, : self.num_all_points, :],
                 self.object_colors,
                 self.controller_points,
@@ -566,6 +675,659 @@ class InvPhyTrainerWarp:
                 save_video=True,
                 save_path=video_path,
             )
+
+    def render_backward(
+        self,
+        model_path,
+        gs_path,
+        start_frame,
+        end_frame,
+        video_path=None,
+        debug_video_path=None,
+        mask_dir=None,
+        save_trajectory=False,
+        save_path=None,
+        object_control=False,
+        object_control_ratio=0.01,
+        object_control_mode="hard",
+        object_control_alpha=0.2,
+        object_control_seed=42,
+        object_control_indices_path=None,
+    ):
+        """Render frames backward from start_frame down to end_frame using reversed controller targets."""
+        logger.info(f"Loading model from {model_path}")
+        checkpoint = torch.load(model_path, map_location=cfg.device)
+
+        spring_Y = checkpoint["spring_Y"]
+        collide_elas = checkpoint["collide_elas"]
+        collide_fric = checkpoint["collide_fric"]
+        collide_object_elas = checkpoint["collide_object_elas"]
+        collide_object_fric = checkpoint["collide_object_fric"]
+        num_object_springs = checkpoint["num_object_springs"]
+        ## check number of springs
+
+        print("simulator.n_springs =", self.simulator.n_springs)
+        assert (
+            len(spring_Y) == self.simulator.n_springs
+        ), "Check if the loaded checkpoint match the config file to connect the springs"
+
+        self.simulator.set_spring_Y(torch.log(spring_Y).detach().clone())
+        self.simulator.set_collide(
+            collide_elas.detach().clone(), collide_fric.detach().clone()
+        )
+        self.simulator.set_collide_object(
+            collide_object_elas.detach().clone(),
+            collide_object_fric.detach().clone(),
+        )
+
+        logger.info("Backward rendering start")
+
+        # Warm-start by forward-simulating from frame 0 to start_frame
+        ## Comment out this line if no warmup
+        # logger.info(f"Warm-starting forward simulation from frame 0 to {start_frame}")
+        ## Comment out this line if no warmup
+        self.simulator.set_init_state(
+            self.simulator.wp_init_vertices, self.simulator.wp_init_velocities
+        )
+
+
+        ## Comment out this line if no warmup
+        # Forward warm-up to start_frame to get Gaussian state
+        # with wp.ScopedTimer("warm_up"):
+        #     for i in tqdm(range(1, start_frame + 1), desc="Warm-up"):
+        #         if cfg.data_type == "real":
+        #             self.simulator.set_controller_target(i, pure_inference=True)
+        #         if self.simulator.object_collision_flag:
+        #             self.simulator.update_collision_graph()
+
+        #         if cfg.use_graph:
+        #             wp.capture_launch(self.simulator.forward_graph)
+        #         else:
+        #             self.simulator.step()
+
+        #         self.simulator.set_init_state(
+        #             self.simulator.wp_states[-1].wp_x,
+        #             self.simulator.wp_states[-1].wp_v,
+        #         )
+        ## Comment out this line if no warmup
+
+
+
+
+
+        # Load Gaussians
+        vis_cam_idx = 0
+        FPS = cfg.FPS
+        width, height = cfg.WH
+        intrinsic = cfg.intrinsics[vis_cam_idx]
+        w2c = cfg.w2cs[vis_cam_idx]
+
+        gaussians = GaussianModel(sh_degree=3)
+        gaussians.load_ply(gs_path)
+        gaussians = remove_gaussians_with_low_opacity(gaussians, 0.1)
+        gaussians.isotropic = True
+        current_pos = gaussians.get_xyz
+        current_rot = gaussians.get_rotation
+        use_white_background = True
+        bg_color = [1, 1, 1] if use_white_background else [0, 0, 0]
+        background = torch.tensor(bg_color, dtype=torch.float32, device=cfg.device)
+        view = self._create_gs_view(w2c, intrinsic, height, width)
+
+        relations = None
+        weights = None
+        weights_indices = None
+        prev_x = wp.to_torch(
+            self.simulator.wp_states[0].wp_x, requires_grad=False
+        ).clone()
+        train_start = getattr(cfg, "train_start", 0) or 0
+        train_start = int(train_start)
+        if start_frame > train_start:
+            logger.info(
+                f"Warm-starting forward simulation from frame {train_start} to {start_frame}"
+            )
+            with wp.ScopedTimer("warm_up"):
+                for i in tqdm(range(train_start + 1, start_frame + 1), desc="Warm-up"):
+                    if cfg.data_type == "real":
+                        self.simulator.set_controller_target(i, pure_inference=True)
+                    if self.simulator.object_collision_flag:
+                        self.simulator.update_collision_graph()
+
+                    if cfg.use_graph:
+                        wp.capture_launch(self.simulator.forward_graph)
+                    else:
+                        self.simulator.step()
+
+                    x = wp.to_torch(
+                        self.simulator.wp_states[-1].wp_x, requires_grad=False
+                    )
+                    with torch.no_grad():
+                        if relations is None:
+                            relations = get_topk_indices(prev_x, K=16)
+                        if weights is None:
+                            weights, weights_indices = knn_weights_sparse(
+                                prev_x, current_pos, K=16
+                            )
+                        weights = calc_weights_vals_from_indices(
+                            prev_x, current_pos, weights_indices
+                        )
+                        current_pos, current_rot, _ = interpolate_motions_speedup(
+                            bones=prev_x,
+                            motions=x - prev_x,
+                            relations=relations,
+                            weights=weights,
+                            weights_indices=weights_indices,
+                            xyz=current_pos,
+                            quat=current_rot,
+                        )
+                        gaussians._xyz = current_pos
+                        gaussians._rotation = current_rot
+
+                    self.simulator.set_init_state(
+                        self.simulator.wp_states[-1].wp_x,
+                        self.simulator.wp_states[-1].wp_v,
+                    )
+                    prev_x = x.clone()
+
+            relations = None
+            weights = None
+            weights_indices = None
+
+        video_writer = None
+        if video_path is not None:
+            os.makedirs(os.path.dirname(video_path), exist_ok=True)
+            fourcc = cv2.VideoWriter_fourcc(*"avc1")
+            video_writer = cv2.VideoWriter(video_path, fourcc, FPS, (width, height))
+        if mask_dir is not None:
+            os.makedirs(mask_dir, exist_ok=True)
+        gaussian_render_failed = False
+        debug_video_writer = None
+        if debug_video_path is not None:
+            os.makedirs(os.path.dirname(debug_video_path), exist_ok=True)
+            fourcc = cv2.VideoWriter_fourcc(*"avc1")
+            debug_video_writer = cv2.VideoWriter(
+                debug_video_path, fourcc, FPS, (width, height)
+            )
+
+        # Initialize backward trajectory
+        vertices = []
+
+        # Collect frames in forward order during backward pass
+        backward_vertices = [prev_x.cpu()]
+
+        object_control_indices = None
+        if object_control:
+            object_control_indices = self._select_object_control_indices(
+                start_frame,
+                end_frame,
+                object_control_ratio,
+                seed=object_control_seed,
+            )
+            if object_control_indices is None or len(object_control_indices) == 0:
+                logger.warning(
+                    "Object-control ablation requested, but no valid object points were selected."
+                )
+                object_control_indices = None
+            else:
+                logger.info(
+                    f"Object-control ablation selected {len(object_control_indices)} "
+                    f"object points ({object_control_ratio:.4f} ratio, mode={object_control_mode})."
+                )
+                if object_control_indices_path is not None:
+                    os.makedirs(os.path.dirname(object_control_indices_path), exist_ok=True)
+                    with open(object_control_indices_path, "w") as f:
+                        json.dump(
+                            {
+                                "start_frame": int(start_frame),
+                                "end_frame": int(end_frame),
+                                "ratio": float(object_control_ratio),
+                                "mode": object_control_mode,
+                                "alpha": float(object_control_alpha),
+                                "seed": int(object_control_seed),
+                                "indices": object_control_indices.detach().cpu().tolist(),
+                            },
+                            f,
+                            indent=2,
+                        )
+                        f.write("\n")
+
+        prev_target = self.simulator.controller_points[start_frame]
+
+        with wp.ScopedTimer("backward_render"):
+            for frame_idx in tqdm(range(start_frame, end_frame, -1), desc="Backward render"):
+                if frame_idx < 1:
+                    break
+
+                # Set controller targets in reverse (from frame_idx to frame_idx-1)
+                current_target = self.simulator.controller_points[frame_idx - 1]
+                self.simulator.set_controller_interactive(prev_target, current_target)
+
+                if self.simulator.object_collision_flag:
+                    self.simulator.update_collision_graph()
+
+                if cfg.use_graph:
+                    wp.capture_launch(self.simulator.forward_graph)
+                else:
+                    self.simulator.step()
+
+                x = wp.to_torch(self.simulator.wp_states[-1].wp_x, requires_grad=False)
+                object_control_target = None
+                object_control_valid = None
+                if object_control_indices is not None:
+                    x, object_control_target, object_control_valid = (
+                        self._apply_object_control_to_state(
+                            x,
+                            frame_idx - 1,
+                            object_control_indices,
+                            mode=object_control_mode,
+                            alpha=object_control_alpha,
+                        )
+                    )
+
+                # Update Gaussians via LBS
+                if prev_x is not None:
+                    with torch.no_grad():
+                        prev_particle_pos = prev_x
+                        cur_particle_pos = x
+
+                        if relations is None:
+                            relations = get_topk_indices(prev_x, K=16)
+
+                        if weights is None:
+                            weights, weights_indices = knn_weights_sparse(
+                                prev_particle_pos, current_pos, K=16
+                            )
+
+                        weights = calc_weights_vals_from_indices(
+                            prev_particle_pos, current_pos, weights_indices
+                        )
+
+                        current_pos, current_rot, _ = interpolate_motions_speedup(
+                            bones=prev_particle_pos,
+                            motions=cur_particle_pos - prev_particle_pos,
+                            relations=relations,
+                            weights=weights,
+                            weights_indices=weights_indices,
+                            xyz=current_pos,
+                            quat=current_rot,
+                        )
+
+                        gaussians._xyz = current_pos
+                        gaussians._rotation = current_rot
+
+                torch.cuda.synchronize()
+
+                if debug_video_writer is not None:
+                    frame_path = f"{cfg.overlay_path}/{vis_cam_idx}/{frame_idx - 1}.png"
+                    debug_frame = cv2.imread(frame_path)
+                    if debug_frame is None:
+                        debug_frame = np.ones((height, width, 3), dtype=np.uint8) * 255
+                    debug_frame = self._draw_spring_mass_debug_overlay(
+                        debug_frame,
+                        x,
+                        current_target,
+                        frame_idx - 1,
+                        intrinsic,
+                        w2c,
+                        width,
+                        height,
+                        object_control_indices=object_control_indices,
+                        object_control_target=object_control_target,
+                        object_control_valid=object_control_valid,
+                    )
+                    debug_video_writer.write(debug_frame)
+
+                if video_writer is not None and not gaussian_render_failed:
+                    frame_path = f"{cfg.overlay_path}/{vis_cam_idx}/{frame_idx - 1}.png"
+                    frame = cv2.imread(frame_path)
+                    if frame is None:
+                        frame = np.ones((height, width, 3), dtype=np.uint8) * 255
+                    else:
+                        frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+
+                    try:
+                        results = render_gaussian(view, gaussians, None, background)
+                    except Exception as exc:
+                        logger.error(
+                            f"Gaussian rendering failed; continuing debug render only: {exc}"
+                        )
+                        gaussian_render_failed = True
+                        if video_writer is not None:
+                            video_writer.release()
+                            video_writer = None
+                        results = None
+                    if results is not None:
+                        rendering = results["render"]
+                        image = rendering.permute(1, 2, 0).detach().cpu().numpy()
+
+                        image = image.clip(0, 1)
+                        if use_white_background:
+                            image_mask = np.logical_and(
+                                (image != 1.0).any(axis=2),
+                                image[:, :, 3] > 100 / 255,
+                            )
+                        else:
+                            image_mask = np.logical_and(
+                                (image != 0.0).any(axis=2),
+                                image[:, :, 3] > 100 / 255,
+                            )
+                        if mask_dir is not None:
+                            cv2.imwrite(
+                                f"{mask_dir}/{frame_idx - 1}.png",
+                                (image_mask.astype(np.uint8) * 255),
+                            )
+                        image[~image_mask, 3] = 0
+
+                        alpha = image[..., 3:4]
+                        rgb = image[..., :3] * 255
+                        frame = alpha * rgb + (1 - alpha) * frame
+                        frame = frame.astype(np.uint8)
+                        frame = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
+                        video_writer.write(frame)
+
+                # Store frames (insert at beginning to maintain original frame order)
+                backward_vertices.insert(0, x.cpu())
+
+                # Update state for next iteration
+                corrected_x_wp = wp.from_torch(
+                    x.detach().contiguous(), dtype=wp.vec3, requires_grad=False
+                )
+                self.simulator.set_init_state(
+                    corrected_x_wp,
+                    self.simulator.wp_states[-1].wp_v,
+                )
+
+                prev_x = x.clone()
+                prev_target = current_target
+
+        # Convert to tensor
+        backward_vertices = torch.stack(backward_vertices, dim=0)
+
+        if save_trajectory:
+            logger.info(f"Save backward trajectory to {save_path}")
+            vertices_to_save = backward_vertices.cpu().numpy()
+            with open(save_path, "wb") as f:
+                pickle.dump(vertices_to_save, f)
+
+        if video_writer is not None:
+            video_writer.release()
+        if debug_video_writer is not None:
+            debug_video_writer.release()
+
+        logger.info("Backward rendering complete")
+
+    def _select_object_control_indices(
+        self, start_frame, end_frame, ratio, seed=42, min_points=1
+    ):
+        if self.object_points is None or self.object_visibilities is None:
+            return None
+
+        num_points = int(self.num_original_points)
+        if num_points <= 0 or ratio <= 0:
+            return None
+
+        start_frame = int(np.clip(start_frame, 0, self.object_points.shape[0] - 1))
+        end_frame = int(np.clip(end_frame, 0, self.object_points.shape[0] - 1))
+        lo, hi = sorted([start_frame, end_frame])
+
+        points_np = self.object_points.detach().cpu().numpy()
+        vis_np = self.object_visibilities.detach().cpu().numpy().astype(bool)
+        point_norms = np.linalg.norm(points_np, axis=2) > 1e-9
+        candidate_mask = vis_np[start_frame] & point_norms[start_frame]
+
+        k = max(min_points, int(np.ceil(num_points * float(ratio))))
+
+        # Prefer tracks that remain visible across the ablation interval, but fall
+        # back to start-frame visibility if that is too strict for occluded videos.
+        persistent_mask = candidate_mask & vis_np[lo : hi + 1].all(axis=0)
+        if persistent_mask.sum() >= k:
+            candidate_mask = persistent_mask
+
+        candidate_indices = np.where(candidate_mask)[0]
+        if len(candidate_indices) == 0:
+            return None
+
+        k = min(k, len(candidate_indices))
+        candidate_points = points_np[start_frame, candidate_indices]
+        rng = np.random.default_rng(seed)
+        first = int(rng.integers(len(candidate_indices)))
+        selected_local = [first]
+        min_dist_sq = np.sum((candidate_points - candidate_points[first]) ** 2, axis=1)
+
+        for _ in range(1, k):
+            next_idx = int(np.argmax(min_dist_sq))
+            selected_local.append(next_idx)
+            dist_sq = np.sum((candidate_points - candidate_points[next_idx]) ** 2, axis=1)
+            min_dist_sq = np.minimum(min_dist_sq, dist_sq)
+
+        selected = candidate_indices[np.array(selected_local, dtype=np.int64)]
+        return torch.tensor(selected, dtype=torch.long, device=cfg.device)
+
+    def _apply_object_control_to_state(
+        self, x, frame_idx, selected_indices, mode="hard", alpha=0.2
+    ):
+        if selected_indices is None or len(selected_indices) == 0:
+            return x, None, None
+        if frame_idx < 0 or frame_idx >= self.object_points.shape[0]:
+            return x, None, None
+
+        target = self.object_points[frame_idx, selected_indices]
+        if self.object_visibilities is not None:
+            valid = self.object_visibilities[frame_idx, selected_indices].bool()
+        else:
+            valid = torch.ones(len(selected_indices), dtype=torch.bool, device=cfg.device)
+        valid = valid & (torch.linalg.norm(target, dim=1) > 1e-9)
+        if valid.sum() == 0:
+            return x, target, valid
+
+        corrected = x.clone()
+        valid_indices = selected_indices[valid]
+        valid_target = target[valid]
+        if mode == "soft":
+            blend = float(np.clip(alpha, 0.0, 1.0))
+            corrected[valid_indices] = (1.0 - blend) * corrected[valid_indices] + blend * valid_target
+        else:
+            corrected[valid_indices] = valid_target
+        return corrected, target, valid
+
+    def _project_points_to_pixels(self, points, intrinsic, w2c, width, height):
+        points = np.asarray(points)
+        if points.size == 0:
+            return np.zeros((0, 2), dtype=np.int32), np.zeros((0,), dtype=bool)
+        points_h = np.concatenate(
+            [points, np.ones((points.shape[0], 1), dtype=points.dtype)], axis=1
+        )
+        points_camera = (w2c @ points_h.T).T[:, :3]
+        pixels_h = (intrinsic @ points_camera.T).T
+        valid_depth = pixels_h[:, 2] > 1e-6
+        pixels = np.zeros((points.shape[0], 2), dtype=np.float32)
+        pixels[valid_depth] = pixels_h[valid_depth, :2] / pixels_h[valid_depth, 2:3]
+        valid = (
+            valid_depth
+            & (pixels[:, 0] >= 0)
+            & (pixels[:, 0] < width)
+            & (pixels[:, 1] >= 0)
+            & (pixels[:, 1] < height)
+        )
+        return np.round(pixels).astype(np.int32), valid
+
+    def _draw_projected_points(
+        self, frame, points, intrinsic, w2c, width, height, color, radius=2
+    ):
+        pixels, valid = self._project_points_to_pixels(
+            points, intrinsic, w2c, width, height
+        )
+        for u, v in pixels[valid]:
+            cv2.circle(frame, (int(u), int(v)), radius, color, -1, lineType=cv2.LINE_AA)
+        return frame
+
+    def _draw_projected_springs(
+        self,
+        frame,
+        points,
+        springs,
+        intrinsic,
+        w2c,
+        width,
+        height,
+        color,
+        max_lines=None,
+        thickness=1,
+    ):
+        if len(springs) == 0:
+            return frame
+        springs = np.asarray(springs)
+        if max_lines is not None and len(springs) > max_lines:
+            step = int(np.ceil(len(springs) / max_lines))
+            springs = springs[::step]
+        pixels, valid = self._project_points_to_pixels(
+            points, intrinsic, w2c, width, height
+        )
+        for i, j in springs:
+            if valid[i] and valid[j]:
+                p0 = tuple(pixels[i].astype(int))
+                p1 = tuple(pixels[j].astype(int))
+                cv2.line(frame, p0, p1, color, thickness, lineType=cv2.LINE_AA)
+        return frame
+
+    def _draw_spring_mass_debug_overlay(
+        self,
+        frame,
+        x,
+        controller_target,
+        frame_idx,
+        intrinsic,
+        w2c,
+        width,
+        height,
+        object_control_indices=None,
+        object_control_target=None,
+        object_control_valid=None,
+    ):
+        sim_points = x.detach().cpu().numpy()
+        springs = self.init_springs.detach().cpu().numpy()
+        num_object_springs = int(self.num_object_springs)
+        object_springs = springs[:num_object_springs]
+        controller_springs = springs[num_object_springs:]
+
+        object_points = sim_points[: self.num_original_points]
+        extra_points = sim_points[self.num_original_points : self.num_all_points]
+        controller_points = np.asarray(controller_target.detach().cpu().numpy())
+        debug_points_with_controllers = np.concatenate(
+            [sim_points, controller_points], axis=0
+        )
+
+        frame = self._draw_projected_springs(
+            frame,
+            sim_points,
+            object_springs,
+            intrinsic,
+            w2c,
+            width,
+            height,
+            color=(255, 80, 0),
+            max_lines=2500,
+            thickness=1,
+        )
+        frame = self._draw_projected_springs(
+            frame,
+            debug_points_with_controllers,
+            controller_springs,
+            intrinsic,
+            w2c,
+            width,
+            height,
+            color=(0, 255, 255),
+            max_lines=None,
+            thickness=1,
+        )
+
+        if self.object_visibilities is not None:
+            gt_points = self.object_points[frame_idx][
+                self.object_visibilities[frame_idx]
+            ].detach().cpu().numpy()
+            frame = self._draw_projected_points(
+                frame, gt_points, intrinsic, w2c, width, height, (0, 255, 0), radius=1
+            )
+
+        frame = self._draw_projected_points(
+            frame, extra_points, intrinsic, w2c, width, height, (150, 150, 150), radius=1
+        )
+        frame = self._draw_projected_points(
+            frame, object_points, intrinsic, w2c, width, height, (255, 255, 0), radius=2
+        )
+        frame = self._draw_projected_points(
+            frame, controller_points, intrinsic, w2c, width, height, (0, 0, 255), radius=4
+        )
+
+        if object_control_indices is not None and object_control_target is not None:
+            selected_sim = x[object_control_indices].detach().cpu().numpy()
+            selected_target = object_control_target.detach().cpu().numpy()
+            if object_control_valid is not None:
+                valid_mask = object_control_valid.detach().cpu().numpy().astype(bool)
+                selected_sim = selected_sim[valid_mask]
+                selected_target = selected_target[valid_mask]
+            frame = self._draw_projected_points(
+                frame,
+                selected_target,
+                intrinsic,
+                w2c,
+                width,
+                height,
+                (255, 0, 255),
+                radius=4,
+            )
+            frame = self._draw_projected_points(
+                frame,
+                selected_sim,
+                intrinsic,
+                w2c,
+                width,
+                height,
+                (0, 165, 255),
+                radius=3,
+            )
+
+        label_lines = [
+            f"frame {frame_idx}",
+            "green: gt visible object",
+            "cyan: sim object nodes",
+            "red: predicted controller targets"
+            if getattr(self, "controller_points_are_predicted", False)
+            else "red: controller targets",
+            "yellow: controller springs",
+            "blue: sampled object springs",
+        ]
+        if object_control_indices is not None:
+            label_lines.extend(
+                [
+                    "magenta: object-control targets",
+                    "orange: object-control sim nodes",
+                ]
+            )
+        y = 22
+        for label in label_lines:
+            cv2.putText(
+                frame,
+                label,
+                (12, y),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.5,
+                (0, 0, 0),
+                3,
+                lineType=cv2.LINE_AA,
+            )
+            cv2.putText(
+                frame,
+                label,
+                (12, y),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.5,
+                (255, 255, 255),
+                1,
+                lineType=cv2.LINE_AA,
+            )
+            y += 18
+        return frame
 
     def on_press(self, key):
         try:
@@ -1086,7 +1848,7 @@ class InvPhyTrainerWarp:
             # Initialize keyboard tracking variables
             self.virtual_keys = {}     # Dictionary to track virtual keys with timestamps
             self.virtual_key_duration = 0.03  # Virtual key press duration in seconds
-        
+
         # Only start keyboard listener if pynput is available (not in headless mode)
         listener = None
         if keyboard is not None:
@@ -1259,7 +2021,7 @@ class InvPhyTrainerWarp:
                         self.pressed_keys.add(key_char)
                     elif key == 27:  # ESC key to exit
                         break
-                
+
                 # Process all keyboard inputs (both physical and virtual)
                 # For virtual keys, check if they're still active based on timestamp
                 current_time = time.time()
@@ -1267,14 +2029,14 @@ class InvPhyTrainerWarp:
                 for k, press_time in self.virtual_keys.items():
                     if current_time - press_time > self.virtual_key_duration:
                         keys_to_remove.append(k)
-                
+
                 # Remove expired virtual keys
                 for k in keys_to_remove:
                     if k in self.pressed_keys:
                         self.pressed_keys.discard(k)
                     if k in self.virtual_keys:
                         del self.virtual_keys[k]
-            
+
             frame_comp_time = (
                 frame_timer.stop() + frame_setup_time
             )  # Total frame compositing time

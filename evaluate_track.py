@@ -46,8 +46,8 @@ for dir_name in dir_names:
     with open(f"{base_path}/{case_name}/split.json", "r") as f:
         split = json.load(f)
     frame_len = split["frame_len"]
-    train_frame = split["train"][1]
-    test_frame = split["test"][1]
+    train_start, train_end = split["train"]
+    test_start, test_end = split["test"]
 
     with open(f"{prediction_path}/{case_name}/inference.pkl", "rb") as f:
         vertices = pickle.load(f)
@@ -62,10 +62,10 @@ for dir_name in dir_names:
     dis, idx = kdtree.query(gt_track_3d[0][mask])
 
     train_track_error = evaluate_prediction(
-        1, train_frame, vertices, gt_track_3d, idx, mask
+        train_start + 1, train_end, vertices, gt_track_3d, idx, mask
     )
     test_track_error = evaluate_prediction(
-        train_frame, test_frame, vertices, gt_track_3d, idx, mask
+        test_start + 1, test_end, vertices, gt_track_3d, idx, mask
     )
     writer.writerow([case_name, train_track_error, test_track_error])
 file.close()

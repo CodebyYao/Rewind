@@ -16,6 +16,7 @@ sys.argv = _original_argv_cma
 import cma
 import pickle
 import os
+from scipy.spatial import KDTree
 
 
 class OptimizerCMA:
@@ -23,7 +24,9 @@ class OptimizerCMA:
         self,
         data_path,
         base_dir,
-        train_frame,
+        train_start=0,
+        train_end=None,
+        train_frame=None,
         mask_path=None,
         velocity_path=None,
         device="cuda:0",
@@ -32,7 +35,11 @@ class OptimizerCMA:
         cfg.base_dir = base_dir
         cfg.device = device
         cfg.run_name = base_dir.split("/")[-1]
-        cfg.train_frame = train_frame
+        if train_end is None and train_frame is not None:
+            train_end = train_frame
+        cfg.train_start = train_start
+        cfg.train_end = train_end
+        cfg.train_frame = train_end if train_end is not None else train_frame
 
         if not os.path.exists(f"{cfg.base_dir}/optimizeCMA"):
             # Create directory if it doesn't exist
@@ -53,6 +60,8 @@ class OptimizerCMA:
             self.num_original_points = self.dataset.num_original_points
             self.num_surface_points = self.dataset.num_surface_points
             self.num_all_points = self.dataset.num_all_points
+            if cfg.train_start is not None and cfg.train_start > 0:
+                self.structure_points = self._deform_structure_points(cfg.train_start)
         elif cfg.data_type == "synthetic":
             self.dataset = SimpleData(visualize=False)
             self.object_points = self.dataset.data
@@ -78,6 +87,79 @@ class OptimizerCMA:
         else:
             raise ValueError(f"Data type {cfg.data_type} not supported")
 
+    def _resolve_train_range(self):
+        train_start = getattr(cfg, "train_start", 0)
+        train_end = getattr(cfg, "train_end", None)
+        if train_end is None:
+            train_end = (
+                cfg.train_frame
+                if hasattr(cfg, "train_frame") and cfg.train_frame is not None
+                else self.dataset.frame_len
+            )
+        train_start = max(0, int(train_start))
+        train_end = min(int(train_end), self.dataset.frame_len)
+        if train_end <= train_start + 1:
+            raise ValueError(
+                f"Invalid train range: start={train_start}, end={train_end}"
+            )
+        return train_start, train_end
+
+    def _deform_structure_points(self, start_frame):
+        """Deform all structure points to start_frame without using invisible zero tracks."""
+        if self.num_original_points is None or start_frame <= 0:
+            return self.structure_points
+
+        obj0 = self.object_points[0].detach().cpu().numpy()
+        objt = self.object_points[start_frame].detach().cpu().numpy()
+        visible = self.object_visibilities[start_frame].detach().cpu().numpy()
+        valid_points = visible & (np.linalg.norm(objt, axis=1) > 1e-9)
+        if valid_points.sum() == 0:
+            raise ValueError(f"No visible object points at start frame {start_frame}")
+
+        deformed_original = obj0.copy()
+        deformed_original[valid_points] = objt[valid_points]
+        delta = deformed_original - obj0
+        if (~valid_points).sum() > 0:
+            tree = KDTree(obj0[valid_points])
+            _, nn_idx = tree.query(obj0[~valid_points])
+            nearest_valid = np.where(valid_points)[0][nn_idx]
+            deformed_original[~valid_points] = (
+                obj0[~valid_points] + delta[nearest_valid]
+            )
+
+        surface = (
+            self.structure_points[
+                self.num_original_points : self.num_surface_points
+            ]
+            .detach()
+            .cpu()
+            .numpy()
+        )
+        interior = (
+            self.structure_points[self.num_surface_points : self.num_all_points]
+            .detach()
+            .cpu()
+            .numpy()
+        )
+
+        extras = np.concatenate([surface, interior], axis=0)
+        if extras.size == 0:
+            new_structure = deformed_original
+        else:
+            tree = KDTree(obj0)
+            _, nn_idx = tree.query(extras)
+            extras_deformed = extras + delta[nn_idx]
+            new_structure = np.concatenate([deformed_original, extras_deformed], axis=0)
+
+        return torch.tensor(new_structure, dtype=torch.float32, device=cfg.device)
+
+    def _build_init_state(self, start_frame):
+        init_x = wp.to_torch(self.simulator.wp_init_vertices, requires_grad=False).clone()
+        init_v = wp.to_torch(self.simulator.wp_init_velocities, requires_grad=False).clone()
+        init_x_wp = wp.from_torch(init_x, dtype=wp.vec3, requires_grad=False)
+        init_v_wp = wp.from_torch(init_v, dtype=wp.vec3, requires_grad=False)
+        return init_x_wp, init_v_wp
+
     def _init_start(
         self,
         object_points,
@@ -86,6 +168,7 @@ class OptimizerCMA:
         object_max_neighbours=30,
         controller_radius=0.04,
         controller_max_neighbours=50,
+        controller_min_neighbours=8,
         mask=None,
     ):
         object_points = object_points.cpu().numpy()
@@ -124,12 +207,19 @@ class OptimizerCMA:
                 # Connect the springs between the controller points and the object points
                 num_object_points = len(points)
                 points = np.concatenate([points, controller_points], axis=0)
+                controller_min_neighbours = min(
+                    int(controller_min_neighbours), num_object_points
+                )
                 for i in range(len(controller_points)):
                     [k, idx, _] = pcd_tree.search_hybrid_vector_3d(
                         controller_points[i],
                         controller_radius,
                         controller_max_neighbours,
                     )
+                    if len(idx) < controller_min_neighbours:
+                        [_, idx, _] = pcd_tree.search_knn_vector_3d(
+                            controller_points[i], controller_min_neighbours
+                        )
                     for j in idx:
                         springs.append([num_object_points + i, j])
                         rest_lengths.append(
@@ -312,9 +402,11 @@ class OptimizerCMA:
 
         # Initialize the vertices, springs, rest lengths and masses
         if self.controller_points is None:
-            firt_frame_controller_points = None
+            init_controller_points = None
         else:
-            firt_frame_controller_points = self.controller_points[0]
+            controller_start = cfg.train_start if cfg.train_start is not None else 0
+            controller_start = max(0, min(int(controller_start), self.dataset.frame_len - 1))
+            init_controller_points = self.controller_points[controller_start]
         (
             self.init_vertices,
             self.init_springs,
@@ -323,11 +415,12 @@ class OptimizerCMA:
             self.num_object_springs,
         ) = self._init_start(
             self.structure_points,
-            firt_frame_controller_points,
+            init_controller_points,
             object_radius=object_radius,
             object_max_neighbours=object_max_neighbours,
             controller_radius=controller_radius,
             controller_max_neighbours=controller_max_neighbours,
+            controller_min_neighbours=cfg.controller_min_neighbours,
             mask=self.init_masks,
         )
 
@@ -362,9 +455,9 @@ class OptimizerCMA:
             disable_backward=True,
         )
 
-        self.simulator.set_init_state(
-            self.simulator.wp_init_vertices, self.simulator.wp_init_velocities
-        )
+        train_start, train_end = self._resolve_train_range()
+        init_x, init_v = self._build_init_state(train_start)
+        self.simulator.set_init_state(init_x, init_v)
 
         if visualize == True:
             vertices = [
@@ -376,12 +469,17 @@ class OptimizerCMA:
 
         total_loss = 0.0
         if not visualize:
-            # Only optimize on the train frames
-            max_frame = cfg.train_frame
+            max_frame = train_end
         else:
             max_frame = self.dataset.frame_len
 
-        for j in range(1, max_frame):
+        train_steps = max_frame - train_start - 1
+        if train_steps <= 0:
+            raise ValueError(
+                f"Invalid train steps with start={train_start}, end={max_frame}"
+            )
+
+        for j in range(train_start + 1, max_frame):
             self.simulator.set_controller_target(j)
             if self.simulator.object_collision_flag:
                 self.simulator.update_collision_graph()
@@ -419,7 +517,7 @@ class OptimizerCMA:
                 self.simulator.wp_states[-1].wp_v,
             )
 
-        total_loss /= cfg.train_frame - 1
+        total_loss /= train_steps
 
         if visualize == True:
             vertices = torch.stack(vertices, dim=0)

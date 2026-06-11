@@ -25,6 +25,7 @@ class Config:
         self.object_max_neighbours = 30
         self.controller_radius = 0.04
         self.controller_max_neighbours = 50
+        self.controller_min_neighbours = 8
 
         self.spring_Y_min = 0
         self.spring_Y_max = 1e5
@@ -46,6 +47,10 @@ class Config:
         self.chamfer_weight = 1.0
         self.track_weight = 1.0
         self.acc_weight = 0.01
+
+        # Train/test split boundaries (frame indices)
+        self.train_start = 0
+        self.train_end = None
 
         # Other parameters for visualization
         self.overlay_path = None

@@ -31,13 +31,25 @@ if __name__ == "__main__":
     parser = ArgumentParser()
     parser.add_argument("--base_path", type=str, required=True)
     parser.add_argument("--case_name", type=str, required=True)
-    parser.add_argument("--train_frame", type=int, required=True)
+    parser.add_argument("--train_frame", type=int, default=None)
+    parser.add_argument("--train_start", type=int, default=0)
+    parser.add_argument("--train_end", type=int, default=None)
     parser.add_argument("--max_iter", type=int, default=20)
+    parser.add_argument(
+        "--output_dir",
+        type=str,
+        default=None,
+        help="Directory for zero-order optimization outputs. Defaults to experiments_optimization/<case_name>.",
+    )
     args = parser.parse_args()
 
     base_path = args.base_path
     case_name = args.case_name
     train_frame = args.train_frame
+    train_start = args.train_start
+    train_end = args.train_end
+    if train_end is None and train_frame is not None:
+        train_end = train_frame
     max_iter = args.max_iter
 
     if "cloth" in case_name or "package" in case_name:
@@ -45,7 +57,7 @@ if __name__ == "__main__":
     else:
         cfg.load_from_yaml("configs/real.yaml")
 
-    base_dir = f"experiments_optimization/{case_name}"
+    base_dir = args.output_dir or f"experiments_optimization/{case_name}"
 
     # Set the intrinsic and extrinsic parameters for visualization
     with open(f"{base_path}/{case_name}/calibrate.pkl", "rb") as f:
@@ -63,6 +75,8 @@ if __name__ == "__main__":
     optimizer = OptimizerCMA(
         data_path=f"{base_path}/{case_name}/final_data.pkl",
         base_dir=base_dir,
+        train_start=train_start,
+        train_end=train_end,
         train_frame=train_frame,
     )
     optimizer.optimize(max_iter=max_iter)

@@ -27,12 +27,30 @@ if __name__ == "__main__":
     parser = ArgumentParser()
     parser.add_argument("--base_path", type=str, required=True)
     parser.add_argument("--case_name", type=str, required=True)
-    parser.add_argument("--train_frame", type=int, required=True)
+    parser.add_argument("--train_frame", type=int, default=None)
+    parser.add_argument("--train_start", type=int, default=0)
+    parser.add_argument("--train_end", type=int, default=None)
+    parser.add_argument(
+        "--output_dir",
+        type=str,
+        default=None,
+        help="Directory for first-order training outputs. Defaults to experiments/<case_name>.",
+    )
+    parser.add_argument(
+        "--optimal_dir",
+        type=str,
+        default=None,
+        help="Directory containing optimal_params.pkl. Defaults to experiments_optimization/<case_name>.",
+    )
     args = parser.parse_args()
 
     base_path = args.base_path
     case_name = args.case_name
     train_frame = args.train_frame
+    train_start = args.train_start
+    train_end = args.train_end
+    if train_end is None and train_frame is not None:
+        train_end = train_frame
 
     if "cloth" in case_name or "package" in case_name:
         cfg.load_from_yaml("configs/cloth.yaml")
@@ -41,10 +59,11 @@ if __name__ == "__main__":
 
     print(f"[DATA TYPE]: {cfg.data_type}")
 
-    base_dir = f"experiments/{case_name}"
+    base_dir = args.output_dir or f"experiments/{case_name}"
 
     # Read the first-satage optimized parameters
-    optimal_path = f"experiments_optimization/{case_name}/optimal_params.pkl"
+    optimal_dir = args.optimal_dir or f"experiments_optimization/{case_name}"
+    optimal_path = f"{optimal_dir}/optimal_params.pkl"
     assert os.path.exists(
         optimal_path
     ), f"{case_name}: Optimal parameters not found: {optimal_path}"
@@ -69,5 +88,7 @@ if __name__ == "__main__":
         data_path=f"{base_path}/{case_name}/final_data.pkl",
         base_dir=base_dir,
         train_frame=train_frame,
+        train_start=train_start,
+        train_end=train_end,
     )
     trainer.train()

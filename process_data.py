@@ -164,9 +164,10 @@ if PROCESS_FINAL:
 
     # Save the train test split
     frame_len = len(glob.glob(f"{base_path}/{case_name}/pcd/*.npz"))
+    split_point = int(frame_len * 0.3)
     split = {}
     split["frame_len"] = frame_len
-    split["train"] = [0, int(frame_len * 0.7)]
-    split["test"] = [int(frame_len * 0.7), frame_len]
+    split["train"] = [split_point, frame_len]
+    split["test"] = [0, split_point]
     with open(f"{base_path}/{case_name}/split.json", "w") as f:
         json.dump(split, f)

@@ -37,7 +37,9 @@ gnn_test/
 exp_results/
 temp_experiments/
 gaussian_output/
+gaussian_output_*/
 gaussian_output_video/
+gaussian_output_video_*/
 gaussian_output_dynamic*
 interactive_my_test.py
 xarm/
@@ -213,3 +215,27 @@ cython_debug/
 
 # Gradio cache
 .gradio/
+
+# Rewind local data, outputs, and downloaded archives
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.pth
+*.pt
+*.ckpt
+*.glb
+*.ply
+*.mp4
+*.avi
+*.mov
+*.pdf
+data_backup/
+logs/
+matcha_mesh_prior*/
+matcha_output*/
+MAtCha/
+PHYSTWIN_EXPERIMENT_REPORT.md
+README_backward_gaussian_debug.md
+README_matcha_mesh_surfel_densefit8x.md
+phy_env_new_chat.json

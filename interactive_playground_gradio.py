@@ -1,6 +1,7 @@
 """author: Can Li, 2025-12-27"""
 
 import os
+import types
 from datetime import datetime
 import random
 import numpy as np
@@ -24,6 +25,13 @@ os.environ.setdefault("PYGLET_HEADLESS", "1")
 os.environ.setdefault("DISPLAY", "")
 os.environ.setdefault("PYOPENGL_PLATFORM", "osmesa")  # Use OSMesa (software rendering) instead of hardware OpenGL
 
+# Ensure torch extension cache exists for gsplat JIT builds.
+_ext_root = os.environ.get("TORCH_EXTENSIONS_DIR")
+if not _ext_root:
+    _ext_root = os.path.expanduser("~/.cache/torch_extensions")
+    os.environ["TORCH_EXTENSIONS_DIR"] = _ext_root
+os.makedirs(os.path.join(_ext_root, "gsplat_cuda"), exist_ok=True)
+
 
 def set_all_seeds(seed):
     random.seed(seed)
@@ -35,15 +43,61 @@ def set_all_seeds(seed):
     torch.backends.cudnn.benchmark = False
 
 
+def tagged_case_dir(root, case_name, exp_tag):
+    if exp_tag:
+        return os.path.join(root, case_name, exp_tag)
+    return os.path.join(root, case_name)
+
+
+def resolve_train_start(base_path, case_name, exp_tag, explicit_train_start):
+    if explicit_train_start is not None:
+        return int(explicit_train_start)
+    split_name = f"split_{exp_tag}.json" if exp_tag else "split.json"
+    split_path = os.path.join(base_path, case_name, split_name)
+    if os.path.exists(split_path):
+        with open(split_path, "r") as f:
+            split = json.load(f)
+        return int(split["train"][0])
+    return 0
+
+
+def resolve_single_file(pattern, description):
+    matches = sorted(glob.glob(pattern))
+    if len(matches) == 0:
+        raise FileNotFoundError(f"No {description} found for pattern: {pattern}")
+    if len(matches) > 1:
+        logger.warning(f"Multiple {description} files matched {pattern}; using {matches[0]}")
+    return matches[0]
+
+
 class GradioInteractivePlayground:
     """Gradio-based interactive playground wrapper"""
     
-    def __init__(self, trainer, model_path, gs_path, n_ctrl_parts=1, inv_ctrl=False):
+    def __init__(
+        self,
+        trainer,
+        model_path,
+        gs_path,
+        n_ctrl_parts=1,
+        inv_ctrl=False,
+        render_mode="gaussian",
+        mesh_binding_path=None,
+        mesh_max_faces=12000,
+        mesh_renderer="cuda",
+        surfel_path=None,
+        surfel_smooth_normals=False,
+    ):
         self.trainer = trainer
         self.model_path = model_path
         self.gs_path = gs_path
         self.n_ctrl_parts = n_ctrl_parts
         self.inv_ctrl = inv_ctrl
+        self.render_mode = render_mode
+        self.mesh_binding_path = mesh_binding_path
+        self.mesh_max_faces = mesh_max_faces
+        self.mesh_renderer = mesh_renderer
+        self.surfel_path = surfel_path
+        self.surfel_smooth_normals = surfel_smooth_normals
         
         # Queues for communication between simulation thread and Gradio
         self.frame_queue = queue.Queue(maxsize=10)  # Increased queue size to reduce frame drops
@@ -56,6 +110,54 @@ class GradioInteractivePlayground:
         
         # Cache for last frame to avoid showing placeholder when queue is temporarily empty
         self.last_frame = None
+        self._gsplat_ready = False
+
+    def _load_mesh_binding(self, apply_face_cap=True):
+        if not self.mesh_binding_path:
+            raise ValueError("--mesh_binding_path is required for mesh/surfel render modes")
+        logger.info(f"Load mesh binding from {self.mesh_binding_path}")
+        with open(self.mesh_binding_path, "rb") as f:
+            binding = pickle.load(f)
+        binding["faces"] = np.asarray(binding["faces"], dtype=np.int64)
+        if apply_face_cap and self.mesh_max_faces is not None and self.mesh_max_faces > 0:
+            max_faces = int(self.mesh_max_faces)
+            if len(binding["faces"]) > max_faces:
+                stride = int(np.ceil(len(binding["faces"]) / max_faces))
+                logger.info(
+                    f"Interactive mesh face cap: {len(binding['faces'])} -> "
+                    f"{len(binding['faces'][::stride])} faces with stride {stride}"
+                )
+                binding["faces"] = binding["faces"][::stride].copy()
+        binding["vertex_colors"] = np.asarray(binding["vertex_colors"], dtype=np.float32)
+        binding["vertices_init"] = np.asarray(binding["vertices_init"], dtype=np.float32)
+        binding["node_indices"] = np.asarray(binding["node_indices"], dtype=np.int64)
+        binding["weights"] = np.asarray(binding["weights"], dtype=np.float32)
+        binding["node_positions_init"] = np.asarray(binding["node_positions_init"], dtype=np.float32)
+        logger.info(
+            "Interactive mesh binding: "
+            f"{len(binding['vertices_init'])} vertices, {len(binding['faces'])} faces, "
+            f"{len(binding['node_positions_init'])} bound PhysTwin nodes"
+        )
+        return binding
+
+    @staticmethod
+    def _deform_mesh_vertices(binding, object_nodes):
+        idx = binding["node_indices"]
+        weights = binding["weights"][..., None]
+        node_init = binding["node_positions_init"]
+        disp = object_nodes[idx] - node_init[idx]
+        return binding["vertices_init"] + np.sum(weights * disp, axis=1)
+
+    def _ensure_gsplat_extension(self):
+        if self._gsplat_ready:
+            return
+        ext_root = os.environ.get("TORCH_EXTENSIONS_DIR")
+        if not ext_root:
+            ext_root = os.path.expanduser("~/.cache/torch_extensions")
+            os.environ["TORCH_EXTENSIONS_DIR"] = ext_root
+        os.makedirs(os.path.join(ext_root, "gsplat_cuda"), exist_ok=True)
+        from gsplat import rasterization  # noqa: F401
+        self._gsplat_ready = True
         
     def setup_simulation(self):
         """Initialize simulation (same as interactive_playground)"""
@@ -92,27 +194,83 @@ class GradioInteractivePlayground:
         intrinsic = cfg.intrinsics[vis_cam_idx]
         w2c = cfg.w2cs[vis_cam_idx]
 
-        current_target = self.trainer.simulator.controller_points[0]
+        controller_points = self.trainer.simulator.controller_points
+        controller_start = int(getattr(cfg, "train_start", 0) or 0)
+        controller_start = max(0, min(controller_start, controller_points.shape[0] - 1))
+        logger.info(f"Interactive controller start frame: {controller_start}")
+        current_target = controller_points[controller_start].clone()
         vis_controller_points = current_target.cpu().numpy()
 
-        from gaussian_splatting.scene.gaussian_model import GaussianModel
-        from gs_render import remove_gaussians_with_low_opacity
-        
-        gaussians = GaussianModel(sh_degree=3)
-        gaussians.load_ply(self.gs_path)
-        gaussians = remove_gaussians_with_low_opacity(gaussians, 0.1)
-        gaussians.isotropic = True
-        current_pos = gaussians.get_xyz
-        current_rot = gaussians.get_rotation
+        gaussians = None
+        render_pipe = None
+        mesh_binding = None
+        cuda_mesh_renderer = None
+        matcha_surfel_renderer = None
+        if self.render_mode in ("mesh", "surfel"):
+            mesh_binding = self._load_mesh_binding(apply_face_cap=self.render_mode == "mesh")
+            if self.mesh_renderer == "cuda":
+                from cuda_mesh_renderer import CudaVertexColorMeshRenderer
+
+                if self.render_mode == "mesh":
+                    cuda_mesh_renderer = CudaVertexColorMeshRenderer(
+                        mesh_binding["faces"],
+                        mesh_binding["vertex_colors"],
+                        intrinsic,
+                        w2c,
+                        width,
+                        height,
+                    )
+            if self.render_mode == "surfel":
+                from interactive_matcha_surfel_renderer import InteractiveMatchaSurfelRenderer
+
+                logger.info(f"Load interactive MAtCha surfels from {self.surfel_path}")
+                matcha_surfel_renderer = InteractiveMatchaSurfelRenderer(
+                    mesh_binding,
+                    self.surfel_path,
+                    intrinsic,
+                    w2c,
+                    width,
+                    height,
+                    smooth_normals=self.surfel_smooth_normals,
+                )
+        else:
+            from gaussian_splatting.scene.gaussian_model import GaussianModel
+            from gs_render import remove_gaussians_with_low_opacity
+
+            gaussians = GaussianModel(sh_degree=3)
+            gaussians.load_ply(self.gs_path)
+            gaussians = remove_gaussians_with_low_opacity(gaussians, 0.1)
+            gaussians.isotropic = True
+
         use_white_background = True
         bg_color = [1, 1, 1] if use_white_background else [0, 0, 0]
         background = torch.tensor(bg_color, dtype=torch.float32, device="cuda")
         view = self.trainer._create_gs_view(w2c, intrinsic, height, width)
+
+        if self.render_mode != "mesh":
+            render_pipe = types.SimpleNamespace(
+                debug=False,
+                antialiasing=False,
+                compute_cov3D_python=False,
+                convert_SHs_python=False,
+            )
         
         image_path = cfg.bg_img_path
         overlay = cv2.imread(image_path)
         overlay = cv2.cvtColor(overlay, cv2.COLOR_BGR2RGB)
         overlay = torch.tensor(overlay, dtype=torch.float32, device=cfg.device)
+        if cuda_mesh_renderer is not None and mesh_binding is not None:
+            logger.info("Warming up CUDA mesh renderer")
+            cuda_mesh_renderer.render(
+                mesh_binding["vertices_init"],
+                overlay.detach().cpu().numpy().astype(np.uint8),
+            )
+        if matcha_surfel_renderer is not None and mesh_binding is not None:
+            logger.info("Warming up MAtCha surfel renderer")
+            matcha_surfel_renderer.render(
+                mesh_binding["vertices_init"],
+                overlay.detach().cpu().numpy().astype(np.uint8),
+            )
 
         if self.n_ctrl_parts > 1:
             from sklearn.cluster import KMeans
@@ -182,8 +340,13 @@ class GradioInteractivePlayground:
             'view': view,
             'background': background,
             'overlay': overlay,
-            'current_target': current_target,
-            'prev_target': current_target,
+            'current_target': current_target.clone(),
+            'prev_target': current_target.clone(),
+            'controller_start': controller_start,
+            'render_mode': self.render_mode,
+            'mesh_binding': mesh_binding,
+            'cuda_mesh_renderer': cuda_mesh_renderer,
+            'matcha_surfel_renderer': matcha_surfel_renderer,
             'prev_x': None,
             'relations': None,
             'weights': None,
@@ -194,17 +357,26 @@ class GradioInteractivePlayground:
             'intrinsic': intrinsic,
             'w2c': w2c,
             'use_white_background': use_white_background,
+            'render_pipe': render_pipe,
         }
         
     def simulation_loop(self):
         """Main simulation loop running in background thread"""
-        from gaussian_splatting.gaussian_renderer import render as render_gaussian
-        from gaussian_splatting.dynamic_utils import (
-            interpolate_motions_speedup,
-            get_topk_indices,
-            knn_weights_sparse,
-            calc_weights_vals_from_indices,
-        )
+        render_gaussian = None
+        interpolate_motions_speedup = None
+        get_topk_indices = None
+        knn_weights_sparse = None
+        calc_weights_vals_from_indices = None
+        if self.render_mode not in ("mesh", "surfel"):
+            from gaussian_splatting.gaussian_renderer import render as render_gaussian
+            from gaussian_splatting.dynamic_utils import (
+                interpolate_motions_speedup,
+                get_topk_indices,
+                knn_weights_sparse,
+                calc_weights_vals_from_indices,
+            )
+        elif self.render_mode == "mesh" and self.mesh_renderer == "cpu":
+            from mesh_render_utils import render_vertex_color_mesh
         from qqtt.engine.trainer_warp import get_simple_shadow
         import warp as wp
         
@@ -247,28 +419,66 @@ class GradioInteractivePlayground:
                 # Frame initialization
                 frame = state['overlay'].clone()
 
-                # Rendering
-                results = render_gaussian(state['view'], state['gaussians'], None, state['background'])
-                rendering = results["render"]
-                image = rendering.permute(1, 2, 0).detach()
-
-                image = image.clamp(0, 1)
-                if state['use_white_background']:
-                    image_mask = torch.logical_and(
-                        (image != 1.0).any(dim=2), image[:, :, 3] > 100 / 255
-                    )
+                if state['render_mode'] in ("mesh", "surfel"):
+                    binding = state['mesh_binding']
+                    num_bound_nodes = len(binding["node_positions_init"])
+                    object_nodes = x[:num_bound_nodes].detach().cpu().numpy().astype(np.float32)
+                    mesh_vertices = self._deform_mesh_vertices(binding, object_nodes).astype(np.float32)
+                    bg_rgb = frame.detach().cpu().numpy().astype(np.uint8)
+                    if state['render_mode'] == "surfel":
+                        frame, image_mask = state['matcha_surfel_renderer'].render(mesh_vertices, bg_rgb)
+                    elif state['cuda_mesh_renderer'] is not None:
+                        frame, mesh_mask = state['cuda_mesh_renderer'].render(mesh_vertices, bg_rgb)
+                        image_mask = mesh_mask > 0
+                    else:
+                        bg_bgr = cv2.cvtColor(bg_rgb, cv2.COLOR_RGB2BGR)
+                        rendered_bgr, mesh_mask = render_vertex_color_mesh(
+                            mesh_vertices,
+                            binding["faces"],
+                            binding["vertex_colors"],
+                            bg_bgr,
+                            state['intrinsic'],
+                            state['w2c'],
+                            state['width'],
+                            state['height'],
+                        )
+                        frame = cv2.cvtColor(rendered_bgr, cv2.COLOR_BGR2RGB)
+                        image_mask = mesh_mask > 0
                 else:
-                    image_mask = torch.logical_and(
-                        (image != 0.0).any(dim=2), image[:, :, 3] > 100 / 255
+                    # Rendering
+                    self._ensure_gsplat_extension()
+                    # Use diff-gaussian-rasterization by default to avoid gsplat CUDA build issues on CUDA 12.1.
+                    results = render_gaussian(
+                        state['view'],
+                        state['gaussians'],
+                        state['render_pipe'],
+                        state['background'],
+                        use_gsplat=True,
                     )
-                image[..., 3].masked_fill_(~image_mask, 0.0)
+                    rendering = results["render"]
+                    image = rendering.permute(1, 2, 0).detach()
 
-                alpha = image[..., 3:4]
-                rgb = image[..., :3] * 255
-                frame = alpha * rgb + (1 - alpha) * frame
-                frame = frame.cpu().numpy()
-                image_mask = image_mask.cpu().numpy()
-                frame = frame.astype(np.uint8)
+                    image = image.clamp(0, 1)
+                    if image.shape[2] == 4:
+                        color = image[:, :, :3]
+                        alpha_chan = image[:, :, 3]
+                        image_mask = alpha_chan > 100 / 255
+                        image[:, :, 3].masked_fill_(~image_mask, 0.0)
+                        alpha = image[:, :, 3:4]
+                    else:
+                        color = image
+                        if state['use_white_background']:
+                            # Fallback for RGB-only renders.
+                            image_mask = (color < 0.98).any(dim=2)
+                        else:
+                            image_mask = (color > 0.02).any(dim=2)
+                        alpha = image_mask.to(color.dtype).unsqueeze(2)
+
+                    rgb = color * 255
+                    frame = alpha * rgb + (1 - alpha) * frame
+                    frame = frame.cpu().numpy()
+                    image_mask = image_mask.cpu().numpy()
+                    frame = frame.astype(np.uint8)
 
                 frame = self.trainer.update_frame(frame, self.trainer.pressed_keys)
 
@@ -302,7 +512,7 @@ class GradioInteractivePlayground:
                         pass
 
                 # Motion interpolation
-                if prev_x is not None:
+                if prev_x is not None and state['render_mode'] not in ("mesh", "surfel"):
                     with torch.no_grad():
                         prev_particle_pos = prev_x
                         cur_particle_pos = x
@@ -631,20 +841,75 @@ if __name__ == "__main__":
     parser.add_argument("--server_name", type=str, default="0.0.0.0", help="Gradio server name")
     parser.add_argument("--server_port", type=int, default=7860, help="Gradio server port")
     parser.add_argument("--share", action="store_true", help="Create public Gradio link")
+    parser.add_argument(
+        "--exp_tag",
+        type=str,
+        default="",
+        help="Experiment tag such as split50_50. Uses tagged optimization, checkpoint, Gaussian, and split files.",
+    )
+    parser.add_argument(
+        "--train_start",
+        type=int,
+        default=None,
+        help="Override simulator train_start. Defaults to split_<exp_tag>.json train[0] when exp_tag is set.",
+    )
+    parser.add_argument("--model_path", type=str, default=None, help="Explicit best checkpoint path.")
+    parser.add_argument("--gs_path", type=str, default=None, help="Explicit Gaussian point_cloud.ply path.")
+    parser.add_argument("--optimal_path", type=str, default=None, help="Explicit zero-order optimal_params.pkl path.")
+    parser.add_argument(
+        "--render_mode",
+        type=str,
+        choices=["gaussian", "mesh", "surfel"],
+        default="gaussian",
+        help="Interactive renderer to use.",
+    )
+    parser.add_argument(
+        "--mesh_binding_path",
+        type=str,
+        default=None,
+        help="Mesh binding .pkl for --render_mode mesh. Defaults to a tagged dense-fit binding when available.",
+    )
+    parser.add_argument(
+        "--mesh_max_faces",
+        type=int,
+        default=12000,
+        help="Cap rendered mesh faces for interactive CPU rendering. Use 0 to disable thinning.",
+    )
+    parser.add_argument(
+        "--mesh_renderer",
+        type=str,
+        choices=["cuda", "cpu"],
+        default="cuda",
+        help="Mesh renderer backend for --render_mode mesh.",
+    )
+    parser.add_argument(
+        "--surfel_path",
+        type=str,
+        default=None,
+        help="Optimized MAtCha surfel .pkl for --render_mode surfel.",
+    )
+    parser.add_argument(
+        "--surfel_smooth_normals",
+        action="store_true",
+        help="Use smooth interpolated mesh normals when recomputing surfel frames.",
+    )
     args = parser.parse_args()
 
     base_path = args.base_path
     case_name = args.case_name
+    exp_tag = args.exp_tag.strip()
 
     if "cloth" in case_name or "package" in case_name:
         cfg.load_from_yaml("configs/cloth.yaml")
     else:
         cfg.load_from_yaml("configs/real.yaml")
 
-    base_dir = f"./temp_experiments/{case_name}"
+    run_name = f"{case_name}_{exp_tag}" if exp_tag else case_name
+    base_dir = f"./temp_experiments/{run_name}"
 
     # Read the first-stage optimized parameters to set the indifferentiable parameters
-    optimal_path = f"./experiments_optimization/{case_name}/optimal_params.pkl"
+    optimal_dir = tagged_case_dir("./experiments_optimization", case_name, exp_tag)
+    optimal_path = args.optimal_path or f"{optimal_dir}/optimal_params.pkl"
     logger.info(f"Load optimal parameters from: {optimal_path}")
     assert os.path.exists(
         optimal_path
@@ -666,16 +931,95 @@ if __name__ == "__main__":
     cfg.bg_img_path = args.bg_img_path
 
     exp_name = "init=hybrid_iso=True_ldepth=0.001_lnormal=0.0_laniso_0.0_lseg=1.0"
-    gaussians_path = f"{args.gaussian_path}/{case_name}/{exp_name}/point_cloud/iteration_10000/point_cloud.ply"
+    case_exp_dir = tagged_case_dir("./experiments", case_name, exp_tag)
+    tagged_gaussian_path = f"{case_exp_dir}/train/gaussian_final.ply"
+    default_gaussian_path = f"{args.gaussian_path}/{case_name}/{exp_name}/point_cloud/iteration_10000/point_cloud.ply"
+    gaussians_path = args.gs_path or (tagged_gaussian_path if os.path.exists(tagged_gaussian_path) else default_gaussian_path)
+    mesh_binding_path = args.mesh_binding_path
+    if args.render_mode in ("mesh", "surfel") and mesh_binding_path is None:
+        inference_dir = os.path.join("./experiments", case_name, "inference")
+        candidates = []
+        if exp_tag:
+            candidates.extend(
+                [
+                    os.path.join(
+                        inference_dir,
+                        f"gtmesh_matcha_binding_{exp_tag}_gtmesh_densefit8x_fixedalpha.pkl",
+                    ),
+                    os.path.join(
+                        inference_dir,
+                        f"gtmesh_matcha_binding_{exp_tag}_gtmesh_densefit8x.pkl",
+                    ),
+                    os.path.join(inference_dir, f"dataset_mesh_binding_{exp_tag}.pkl"),
+                    os.path.join(
+                        case_exp_dir,
+                        "inference",
+                        f"gtmesh_matcha_binding_{exp_tag}_gtmesh_densefit8x_fixedalpha.pkl",
+                    ),
+                    os.path.join(case_exp_dir, "inference", f"dataset_mesh_binding_{exp_tag}.pkl"),
+                ]
+            )
+        else:
+            candidates.append(os.path.join(inference_dir, "dataset_mesh_binding.pkl"))
+        mesh_binding_path = next((path for path in candidates if os.path.exists(path)), None)
+        if mesh_binding_path is None:
+            raise FileNotFoundError(
+                "No mesh binding found. Pass --mesh_binding_path explicitly. Tried:\n"
+                + "\n".join(candidates)
+            )
+    surfel_path = args.surfel_path
+    if args.render_mode == "surfel" and surfel_path is None:
+        inference_dir = os.path.join("./experiments", case_name, "inference")
+        candidates = []
+        if exp_tag:
+            candidates.extend(
+                [
+                    os.path.join(
+                        inference_dir,
+                        f"gtmesh_matcha_surfels_{exp_tag}_gtmesh_densefit8x_fixedalpha_optimized.pkl",
+                    ),
+                    os.path.join(
+                        inference_dir,
+                        f"gtmesh_matcha_surfels_{exp_tag}_gtmesh_densefit8x_optimized.pkl",
+                    ),
+                    os.path.join(
+                        inference_dir,
+                        f"gtmesh_matcha_surfels_{exp_tag}_gtmesh_denseopt_optimized.pkl",
+                    ),
+                    os.path.join(
+                        inference_dir,
+                        f"matcha_surfels_params_{exp_tag}_matcha_surfels_small_coloropt_optimized.pkl",
+                    ),
+                ]
+            )
+        surfel_path = next((path for path in candidates if os.path.exists(path)), None)
+        if surfel_path is None:
+            raise FileNotFoundError(
+                "No surfel file found. Pass --surfel_path explicitly. Tried:\n"
+                + "\n".join(candidates)
+            )
+    train_start = resolve_train_start(base_path, case_name, exp_tag, args.train_start)
+    logger.info(f"Using train_start={train_start}")
+    logger.info(f"Using Gaussian path: {gaussians_path}")
+    if args.render_mode == "mesh":
+        logger.info(f"Using mesh binding path: {mesh_binding_path}")
+    if args.render_mode == "surfel":
+        logger.info(f"Using mesh binding path: {mesh_binding_path}")
+        logger.info(f"Using surfel path: {surfel_path}")
 
     logger.set_log_file(path=base_dir, name="inference_log")
     trainer = InvPhyTrainerWarp(
         data_path=f"{base_path}/{case_name}/final_data.pkl",
         base_dir=base_dir,
+        train_start=train_start,
         pure_inference_mode=True,
     )
 
-    best_model_path = glob.glob(f"experiments/{case_name}/train/best_*.pth")[0]
+    best_model_path = args.model_path or resolve_single_file(
+        f"{case_exp_dir}/train/best_*.pth",
+        "checkpoint",
+    )
+    logger.info(f"Using checkpoint path: {best_model_path}")
     
     # Create Gradio playground
     playground = GradioInteractivePlayground(
@@ -684,18 +1028,19 @@ if __name__ == "__main__":
         gaussians_path,
         args.n_ctrl_parts,
         args.inv_ctrl,
+        args.render_mode,
+        mesh_binding_path,
+        args.mesh_max_faces,
+        args.mesh_renderer,
+        surfel_path,
+        args.surfel_smooth_normals,
     )
     
     # Create and launch Gradio interface
     demo = create_gradio_interface(playground)
 
-    # NOTE: Temporarily disable launch to debug LLVM CommandLine error.
-    # If running without launch works, the issue is likely triggered during Gradio server startup.
-    # Uncomment the lines below once the environment-side LLVM conflict is resolved.
-    #
-    # demo.launch(
-    #     server_name=args.server_name,
-    #     server_port=args.server_port,
-    #     share=args.share,
-    # )
-
+    demo.launch(
+        server_name=args.server_name,
+        server_port=args.server_port,
+        share=args.share,
+    )

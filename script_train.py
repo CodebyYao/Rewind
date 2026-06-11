@@ -11,8 +11,16 @@ for dir_name in dir_names:
     with open(f"{base_path}/{case_name}/split.json", "r") as f:
         split = json.load(f)
 
-    train_frame = split["train"][1]
+    train_start, train_end = split["train"]
 
     os.system(
-        f"python train_warp.py --base_path {base_path} --case_name {case_name} --train_frame {train_frame}"
+        " ".join(
+            [
+                "python train_warp.py",
+                f"--base_path {base_path}",
+                f"--case_name {case_name}",
+                f"--train_start {train_start}",
+                f"--train_end {train_end}",
+            ]
+        )
     )
