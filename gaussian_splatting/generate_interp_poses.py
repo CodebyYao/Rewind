@@ -2,6 +2,7 @@ import numpy as np
 import scipy.interpolate
 import pickle
 import os
+from argparse import ArgumentParser
 
 
 def normalize(v):
@@ -70,9 +71,16 @@ def generate_interpolated_path(poses: np.ndarray,
 
 
 if __name__ == '__main__':
-    root_dir = "./data/gaussian_data"
-    for scene_name in sorted(os.listdir(root_dir)):
+    parser = ArgumentParser()
+    parser.add_argument("--root_dir", type=str, default="./data/gaussian_data")
+    parser.add_argument("--scenes", nargs="*", default=None)
+    args = parser.parse_args()
+    root_dir = args.root_dir
+    scene_names = args.scenes if args.scenes is not None else sorted(os.listdir(root_dir))
+    for scene_name in scene_names:
         scene_dir = os.path.join(root_dir, scene_name)
+        if not os.path.isdir(scene_dir):
+            continue
         print(f'Processing {scene_name}')
         camera_path = os.path.join(scene_dir, 'camera_meta.pkl')
         with open(camera_path, 'rb') as f:
@@ -91,4 +99,4 @@ if __name__ == '__main__':
         interp_poses = np.concatenate([interp_poses_01, interp_poses_12, interp_poses_20], 0)
         output_poses = [np.vstack([pose, np.array([0, 0, 0, 1])]) for pose in interp_poses]
         pickle.dump(output_poses, open(os.path.join(scene_dir, 'interp_poses.pkl'), 'wb'))
-        
+

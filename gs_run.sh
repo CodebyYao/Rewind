@@ -1,45 +1,84 @@
-output_dir="./gaussian_output"
-output_video_dir="./gaussian_output_video"
-# scenes=("double_lift_cloth_1" "double_lift_cloth_3" "double_lift_sloth" "double_lift_zebra"
-#         "double_stretch_sloth" "double_stretch_zebra"
-#         "rope_double_hand"
-#         "single_clift_cloth_1" "single_clift_cloth_3"
-#         "single_lift_cloth" "single_lift_cloth_1" "single_lift_cloth_3" "single_lift_cloth_4"
-#         "single_lift_dinosor" "single_lift_rope" "single_lift_sloth" "single_lift_zebra"
-#         "single_push_rope" "single_push_rope_1" "single_push_rope_4"
-#         "single_push_sloth"
-#         "weird_package")
+#!/usr/bin/env bash
+set -euo pipefail
 
-scenes=("double_stretch_sloth")
+PYTHON_BIN="${PYTHON_BIN:-python}"
+SOURCE_ROOT="${SOURCE_ROOT:-./data/gaussian_data}"
+OUTPUT_DIR="${OUTPUT_DIR:-./gaussian_output}"
+OUTPUT_VIDEO_DIR="${OUTPUT_VIDEO_DIR:-./gaussian_output_video}"
+EXP_NAME="${GS_EXP_NAME:-init=hybrid_iso=True_ldepth=0.001_lnormal=0.0_laniso_0.0_lseg=1.0}"
+ITERATIONS="${GS_ITERATIONS:-10000}"
+SKIP_INTERP_POSES="${SKIP_INTERP_POSES:-0}"
+DRY_RUN="${DRY_RUN:-0}"
 
-exp_name="init=hybrid_iso=True_ldepth=0.001_lnormal=0.0_laniso_0.0_lseg=1.0"
+load_scenes() {
+  if [[ -n "${SCENES:-}" ]]; then
+    # shellcheck disable=SC2206
+    scenes=($SCENES)
+    return
+  fi
 
-python ./gaussian_splatting/generate_interp_poses.py
+  if [[ -n "${CASES:-}" ]]; then
+    # shellcheck disable=SC2206
+    scenes=($CASES)
+    return
+  fi
 
-# Iterate over each folder
+  mapfile -t scenes < <("$PYTHON_BIN" - <<'PY'
+import csv
+
+with open("data_config.csv", newline="", encoding="utf-8") as f:
+    for row in csv.reader(f):
+        if row and row[0].strip():
+            print(row[0].strip())
+PY
+  )
+}
+
+load_scenes
+
+if [[ "${#scenes[@]}" -eq 0 ]]; then
+  echo "No Gaussian scenes selected."
+  exit 1
+fi
+
+run_or_echo() {
+  printf 'command:'
+  printf ' %q' "$@"
+  printf '\n'
+
+  if [[ "$DRY_RUN" == "1" ]]; then
+    return 0
+  fi
+
+  "$@"
+}
+
+if [[ "$SKIP_INTERP_POSES" != "1" ]]; then
+  run_or_echo "$PYTHON_BIN" ./gaussian_splatting/generate_interp_poses.py \
+    --root_dir "$SOURCE_ROOT" \
+    --scenes "${scenes[@]}"
+fi
+
 for scene_name in "${scenes[@]}"; do
-    echo "Processing: $scene_name"
+  echo "Processing Gaussian scene: $scene_name"
 
-    # Training
-    python gs_train.py \
-        -s ./data/gaussian_data/${scene_name} \
-        -m ${output_dir}/${scene_name}/${exp_name} \
-        --iterations 10000 \
-        --lambda_depth 0.001 \
-        --lambda_normal 0.0 \
-        --lambda_anisotropic 0.0 \
-        --lambda_seg 1.0 \
-        --use_masks \
-        --isotropic \
-        --gs_init_opt 'hybrid'
+  run_or_echo "$PYTHON_BIN" gs_train.py \
+    -s "${SOURCE_ROOT}/${scene_name}" \
+    -m "${OUTPUT_DIR}/${scene_name}/${EXP_NAME}" \
+    --iterations "$ITERATIONS" \
+    --lambda_depth 0.001 \
+    --lambda_normal 0.0 \
+    --lambda_anisotropic 0.0 \
+    --lambda_seg 1.0 \
+    --use_masks \
+    --isotropic \
+    --gs_init_opt 'hybrid'
 
-    # Rendering
-    python gs_render.py \
-        -s ./data/gaussian_data/${scene_name} \
-        -m ${output_dir}/${scene_name}/${exp_name} \
+  run_or_echo "$PYTHON_BIN" gs_render.py \
+    -s "${SOURCE_ROOT}/${scene_name}" \
+    -m "${OUTPUT_DIR}/${scene_name}/${EXP_NAME}"
 
-    # Convert images to video
-    python gaussian_splatting/img2video.py \
-        --image_folder ${output_dir}/${scene_name}/${exp_name}/test/ours_10000/renders \
-        --video_path ${output_video_dir}/${scene_name}/${exp_name}.mp4
+  run_or_echo "$PYTHON_BIN" gaussian_splatting/img2video.py \
+    --image_folder "${OUTPUT_DIR}/${scene_name}/${EXP_NAME}/test/ours_${ITERATIONS}/renders" \
+    --video_path "${OUTPUT_VIDEO_DIR}/${scene_name}/${EXP_NAME}.mp4"
 done

@@ -101,17 +101,17 @@ if __name__ == "__main__":
         # read the train/test split
         with open(f"{base_path}/{case_name}/split.json", "r") as f:
             split = json.load(f)
-        train_frame = split["train"][1]
-        test_frame = split["test"][1]
+        train_start, train_end = split["train"]
+        test_start, test_end = split["test"]
 
         assert (
-            test_frame == vertices.shape[0]
-        ), f"Test frame {test_frame} != {vertices.shape[0]}"
+            test_end == vertices.shape[0]
+        ), f"Test end {test_end} != {vertices.shape[0]}"
 
-        # Do the statistics on train split, only evalaute from the 2nd frame
+        # Do the statistics on train split, only evalaute from the frame after train_start (frame motion_valid offset)
         results_train = evaluate_prediction(
-            1,
-            train_frame,
+            train_start + 1,
+            train_end,
             vertices,
             object_points,
             object_visibilities,
@@ -120,8 +120,8 @@ if __name__ == "__main__":
             num_surface_points,
         )
         results_test = evaluate_prediction(
-            train_frame,
-            test_frame,
+            test_start + 1,
+            test_end,
             vertices,
             object_points,
             object_visibilities,

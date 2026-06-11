@@ -4,8 +4,15 @@ import torch
 import time
 import cv2
 from .config import cfg
-import pyrender
-import trimesh
+# Optional imports for headless environments
+try:
+    import pyrender
+except (ImportError, OSError):
+    pyrender = None
+try:
+    import trimesh
+except (ImportError, OSError):
+    trimesh = None
 
 
 def visualize_pc(
@@ -61,15 +68,26 @@ def visualize_pc(
 
     # The pcs is a 4d pcd numpy array with shape (n_frames, n_points, 3)
     vis = o3d.visualization.Visualizer()
-    vis.create_window(visible=visualize, width=width, height=height)
+    created = vis.create_window(visible=visualize, width=width, height=height)
+    if not created:
+        return False
 
     if save_video and visualize:
         raise ValueError("Cannot save video and visualize at the same time.")
 
     # Initialize video writer if save_video is True
     if save_video:
+        if save_path is not None:
+            import os
+
+            save_dir = os.path.dirname(save_path)
+            if save_dir:
+                os.makedirs(save_dir, exist_ok=True)
         fourcc = cv2.VideoWriter_fourcc(*"avc1")  # Codec for .mp4 file format
         video_writer = cv2.VideoWriter(save_path, fourcc, FPS, (width, height))
+        if not video_writer.isOpened():
+            vis.destroy_window()
+            return False
 
     if controller_points is not None:
         controller_meshes = []
@@ -104,6 +122,11 @@ def visualize_pc(
                     prev_center.append(origin)
             # Adjust the viewpoint
             view_control = vis.get_view_control()
+            if view_control is None:
+                vis.destroy_window()
+                if save_video:
+                    video_writer.release()
+                return False
             camera_params = o3d.camera.PinholeCameraParameters()
             intrinsic_parameter = o3d.camera.PinholeCameraIntrinsic(
                 width, height, intrinsic
@@ -147,3 +170,4 @@ def visualize_pc(
     vis.destroy_window()
     if save_video:
         video_writer.release()
+    return True
