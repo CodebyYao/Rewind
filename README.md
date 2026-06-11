@@ -1,6 +1,6 @@
 # Rewind: Predicting and Rendering Past Object States with PhysTwin
 
-[Poster / Project Page](https://rewind-beryl.vercel.app/) | [Original PhysTwin](https://github.com/Jianghanxiao/PhysTwin)
+[Poster / Project Page](https://rewind-beryl.vercel.app/) | [Experiment Metrics](EXPERIMENT_METRICS.md) | [Original PhysTwin](https://github.com/Jianghanxiao/PhysTwin)
 
 ## Overview
 
