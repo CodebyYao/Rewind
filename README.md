@@ -30,7 +30,12 @@ After the PhysTwin environment is working, install the additional packages used 
 pip install numba trimesh open3d scipy scikit-learn opencv-python imageio imageio-ffmpeg pillow
 ```
 
-For mesh/MAtCha surfel experiments, this repository vendors the modified MAtCha source under `MAtCha/`. Create the separate `matcha` environment following `MAtCha/README.md`, then download the MAtCha checkpoints:
+For mesh/MAtCha surfel experiments, this repository vendors the modified MAtCha source under `MAtCha/`. Create the separate `matcha` environment by following the official MAtCha setup instructions and the vendored README:
+
+- Official MAtCha repository: https://github.com/Anttwo/MAtCha
+- Local vendored README: `MAtCha/README.md`
+
+The current best Rewind mesh pipeline uses the MAtCha environment and 2DGS/surfel rasterization code, but it does not require MASt3R or Depth-Anything checkpoints because it starts from the PhysTwin dataset mesh or visible object points. Those checkpoints are only needed if you run the full MAtCha reconstruction path, such as `run_matcha_reconstruction.sh`. To prepare that full reconstruction path, download the checkpoints with:
 
 ```bash
 cd MAtCha
