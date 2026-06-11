@@ -171,6 +171,47 @@ For the 9 cases without `shape/matching/final_mesh.glb`, the visible-point mesh 
 | Chamfer L1 ↓ | 0.0108 | 0.0166 | +0.0058 | 0/9 |
 | Tracking Error ↓ | 0.0178 | 0.0189 | +0.0012 | 4/9 |
 
+Per-case appearance metrics:
+
+| Case | Base full PSNR/SSIM/LPIPS | Mesh full PSNR/SSIM/LPIPS | Base object PSNR/SSIM/LPIPS | Mesh object PSNR/SSIM/LPIPS |
+|---|---:|---:|---:|---:|
+| `weird_package` | 30.42/0.934/0.047 | 34.43/0.948/0.032 | 32.24/0.974/0.023 | 37.06/0.985/0.015 |
+| `single_lift_cloth` | 29.78/0.913/0.058 | 35.23/0.949/0.033 | 30.90/0.944/0.043 | 38.01/0.979/0.018 |
+| `single_lift_cloth_1` | 34.55/0.946/0.040 | 35.86/0.944/0.043 | 38.33/0.983/0.011 | 40.02/0.979/0.019 |
+| `single_lift_cloth_3` | 31.22/0.894/0.072 | 33.66/0.910/0.075 | 33.96/0.930/0.049 | 35.88/0.942/0.054 |
+| `single_lift_cloth_4` | 32.13/0.935/0.055 | 33.84/0.931/0.065 | 34.07/0.973/0.024 | 36.00/0.967/0.037 |
+| `double_lift_cloth_3` | 33.54/0.920/0.052 | 35.90/0.921/0.058 | 37.68/0.955/0.031 | 39.05/0.951/0.040 |
+| `single_clift_cloth_1` | 35.24/0.950/0.032 | 36.16/0.942/0.041 | 40.86/0.989/0.006 | 40.20/0.977/0.018 |
+| `single_clift_cloth_3` | 32.63/0.909/0.041 | 35.23/0.902/0.062 | 38.16/0.948/0.019 | 37.67/0.933/0.043 |
+| `double_lift_cloth_1` | 34.32/0.944/0.040 | 37.11/0.948/0.039 | 41.86/0.990/0.008 | 42.89/0.986/0.014 |
+
+Per-case mask and geometry metrics:
+
+| Case | Base IoU | Mesh IoU | Base Chamfer | Mesh Chamfer | Base tracking | Mesh tracking |
+|---|---:|---:|---:|---:|---:|---:|
+| `weird_package` | 0.694 | 0.419 | 0.0205 | 0.0541 | 0.0183 | 0.0238 |
+| `single_lift_cloth` | 0.538 | 0.182 | 0.0343 | 0.0448 | 0.0486 | 0.0533 |
+| `single_lift_cloth_1` | 0.844 | 0.641 | 0.0080 | 0.0088 | 0.0126 | 0.0124 |
+| `single_lift_cloth_3` | 0.877 | 0.735 | 0.0073 | 0.0079 | 0.0204 | 0.0205 |
+| `single_lift_cloth_4` | 0.802 | 0.581 | 0.0115 | 0.0128 | 0.0360 | 0.0356 |
+| `double_lift_cloth_3` | 0.971 | 0.821 | 0.0034 | 0.0067 | 0.0071 | 0.0081 |
+| `single_clift_cloth_1` | 0.972 | 0.913 | 0.0041 | 0.0043 | 0.0070 | 0.0069 |
+| `single_clift_cloth_3` | 0.971 | 0.927 | 0.0037 | 0.0040 | 0.0066 | 0.0061 |
+| `double_lift_cloth_1` | 0.929 | 0.791 | 0.0044 | 0.0058 | 0.0035 | 0.0038 |
+
+Visible-point mesh-surfels wins:
+
+| Metric group | Winning cases |
+|---|---|
+| Full PSNR | `weird_package`, `single_lift_cloth`, `single_lift_cloth_1`, `single_lift_cloth_3`, `single_lift_cloth_4`, `double_lift_cloth_3`, `single_clift_cloth_1`, `single_clift_cloth_3`, `double_lift_cloth_1` |
+| Full SSIM | `weird_package`, `single_lift_cloth`, `single_lift_cloth_3`, `double_lift_cloth_3`, `double_lift_cloth_1` |
+| Full LPIPS | `weird_package`, `single_lift_cloth`, `double_lift_cloth_1` |
+| Object PSNR | `weird_package`, `single_lift_cloth`, `single_lift_cloth_1`, `single_lift_cloth_3`, `single_lift_cloth_4`, `double_lift_cloth_3`, `double_lift_cloth_1` |
+| Object SSIM | `weird_package`, `single_lift_cloth`, `single_lift_cloth_3` |
+| Object LPIPS | `weird_package`, `single_lift_cloth` |
+| Tracking error | `single_lift_cloth_1`, `single_lift_cloth_4`, `single_clift_cloth_1`, `single_clift_cloth_3` |
+| Mask IoU and Chamfer | no wins in this 9-case set |
+
 Available visible-point mesh cases:
 
 ```text
@@ -184,4 +225,3 @@ single_clift_cloth_1
 single_clift_cloth_3
 double_lift_cloth_1
 ```
-
