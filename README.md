@@ -30,10 +30,12 @@ After the PhysTwin environment is working, install the additional packages used 
 pip install numba trimesh open3d scipy scikit-learn opencv-python imageio imageio-ffmpeg pillow
 ```
 
-For mesh/MAtCha surfel experiments, clone MAtCha into the repository root and create the separate `matcha` environment following its README:
+For mesh/MAtCha surfel experiments, this repository vendors the modified MAtCha source under `MAtCha/`. Create the separate `matcha` environment following `MAtCha/README.md`, then download the MAtCha checkpoints:
 
 ```bash
-git clone https://github.com/Anttwo/MAtCha.git MAtCha
+cd MAtCha
+python download_checkpoints.py
+cd ..
 ```
 
 Keep the full MAtCha dependencies in the `matcha` environment rather than mixing them into `phystwin`.
